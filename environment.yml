@@ -1,0 +1,3 @@
+name: work
+dependencies:
+  - python=3.11
