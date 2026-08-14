@@ -1,7 +1,18 @@
-"""RESP2 response encoding."""
+"""RESP2 request parsing and response encoding."""
 
+import re
 from dataclasses import dataclass
 from typing import BinaryIO
+
+MAX_ARGUMENTS = 1024
+MAX_BULK = 8 * 1024 * 1024
+MAX_REQUEST = 16 * 1024 * 1024
+MAX_HEADER = 64
+LENGTH = re.compile(rb"[0-9]+")
+
+
+class ProtocolError(ValueError):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -12,6 +23,40 @@ class Status:
 @dataclass(frozen=True, slots=True)
 class Error:
     message: bytes
+
+
+def _length(stream: BinaryIO, prefix: bytes, limit: int) -> tuple[int, int]:
+    line = stream.readline(MAX_HEADER + 1)
+    if not line or (len(line) <= MAX_HEADER and not line.endswith(b"\n")):
+        raise EOFError("incomplete RESP header")
+    if (len(line) > MAX_HEADER or not line.startswith(prefix)
+            or not line.endswith(b"\r\n") or LENGTH.fullmatch(line[1:-2]) is None):
+        raise ProtocolError("invalid RESP header")
+    size = int(line[1:-2])
+    if size > limit:
+        raise ProtocolError("RESP length exceeds limit")
+    return size, len(line)
+
+
+def read_request(stream: BinaryIO) -> list[bytes]:
+    """Read one nonempty array of bulk strings, leaving pipeline data buffered."""
+    count, total = _length(stream, b"*", MAX_ARGUMENTS)
+    if count == 0:
+        raise ProtocolError("empty command")
+    args = []
+    for _ in range(count):
+        size, header_size = _length(stream, b"$", MAX_BULK)
+        total += header_size + size + 2
+        if total > MAX_REQUEST:
+            raise ProtocolError("request exceeds size limit")
+        payload = stream.read(size)
+        ending = stream.read(2)
+        if len(payload) != size or len(ending) != 2:
+            raise EOFError("incomplete RESP bulk string")
+        if ending != b"\r\n":
+            raise ProtocolError("invalid RESP bulk string ending")
+        args.append(payload)
+    return args
 
 
 def write_response(stream: BinaryIO, value: object) -> None:
