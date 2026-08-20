@@ -3,8 +3,11 @@
 import argparse
 import logging
 import os
+import signal
+from contextlib import ExitStack
 
 from internal.command import Router
+from internal.expiry import ExpiryWorker
 from internal.server import TCPServer
 from internal.store import Store
 
@@ -16,6 +19,13 @@ def port(value: str) -> int:
     return number
 
 
+def positive(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="A small RESP2 key-value server")
     parser.add_argument("--host", default=os.getenv("MINI_REDIS_HOST", "127.0.0.1"))
@@ -24,12 +34,26 @@ def parse_args() -> argparse.Namespace:
 
 
 def run(args: argparse.Namespace) -> None:
-    with TCPServer((args.host, args.port), Router(Store())) as server:
+    store = Store()
+    stopping = False
+
+    def stop(signum: int, frame: object) -> None:
+        nonlocal stopping
+        stopping = True
+
+    with ExitStack() as cleanup:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.signal(signum, stop)
+            cleanup.callback(signal.signal, signum, previous)
+
+        router = Router(store)
+        expiry = ExpiryWorker(store)
+        expiry.start()
+        cleanup.callback(expiry.close)
+        server = cleanup.enter_context(TCPServer((args.host, args.port), router))
         logging.info("Mini Redis listening on %s:%s", *server.server_address)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            return
+        while not stopping:
+            server.handle_request()
 
 
 def main() -> int:
