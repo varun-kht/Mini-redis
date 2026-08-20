@@ -33,7 +33,7 @@ class Router:
             b"PING": (0, 1, self.ping),
             b"ECHO": (1, 1, self.echo),
             b"QUIT": (0, 0, self.quit),
-            b"SET": (2, 2, self.set),
+            b"SET": (2, 4, self.set),
             b"GET": (1, 1, self.get),
             b"DEL": (1, None, self.delete),
             b"EXISTS": (1, None, self.exists),
@@ -42,6 +42,18 @@ class Router:
             b"APPEND": (2, 2, self.append),
             b"MGET": (1, None, self.mget),
             b"MSET": (2, None, self.mset),
+            b"TTL": (1, 1, self.ttl),
+            b"PTTL": (1, 1, self.pttl),
+            b"PEXPIREAT": (2, 2, self.pexpireat),
+            b"LPUSH": (2, None, self.lpush),
+            b"RPUSH": (2, None, self.rpush),
+            b"LRANGE": (3, 3, self.lrange),
+            b"HSET": (3, None, self.hset),
+            b"HGET": (2, 2, self.hget),
+            b"HGETALL": (1, 1, self.hgetall),
+            b"SADD": (2, None, self.sadd),
+            b"SISMEMBER": (2, 2, self.sismember),
+            b"SMEMBERS": (1, 1, self.smembers),
         }
 
     def execute(self, request: list[bytes]) -> object:
@@ -78,8 +90,16 @@ class Router:
         return OK
 
     def set(self, args: list[bytes], now: int, record: Record) -> Status:
+        deadline = None
+        if len(args) != 2:
+            if len(args) != 4 or args[2].upper() not in (b"EX", b"PX"):
+                raise CommandError("ERR syntax error")
+            duration = integer(args[3]) * (1000 if args[2].upper() == b"EX" else 1)
+            if not 0 < duration <= MAX_INTEGER - now:
+                raise CommandError("ERR invalid expire time in SET")
+            deadline = now + duration
         record()
-        self.store.put(args[0], args[1])
+        self.store.put(args[0], args[1], deadline)
         return OK
 
     def get(self, args: list[bytes], now: int, record: Record) -> bytes | None:
@@ -131,3 +151,93 @@ class Router:
         for key, value in zip(args[::2], args[1::2]):
             self.store.put(key, value)
         return OK
+
+    def ttl(self, args: list[bytes], now: int, record: Record) -> int:
+        remaining = self.pttl(args, now, record)
+        return (remaining + 500) // 1000 if remaining >= 0 else remaining
+
+    def pttl(self, args: list[bytes], now: int, record: Record) -> int:
+        key = args[0]
+        if self.store.get(key, now) is None:
+            return -2
+        deadline = self.store.deadlines.get(key)
+        return -1 if deadline is None else deadline - now
+
+    def pexpireat(self, args: list[bytes], now: int, record: Record) -> int:
+        key, raw_deadline = args
+        deadline = integer(raw_deadline)
+        value = self.store.get(key, now)
+        if value is None:
+            return 0
+        record()
+        if deadline <= now:
+            self.store.delete(key)
+        else:
+            self.store.deadlines[key] = deadline
+        return 1
+
+    def _push(self, args: list[bytes], now: int, record: Record, left: bool) -> int:
+        key, *items = args
+        value = self._typed(key, now, list)
+        record()
+        if value is None:
+            value = []
+            self.store.put(key, value)
+        if left:
+            value[:0] = reversed(items)
+        else:
+            value.extend(items)
+        return len(value)
+
+    def lpush(self, args: list[bytes], now: int, record: Record) -> int:
+        return self._push(args, now, record, left=True)
+
+    def rpush(self, args: list[bytes], now: int, record: Record) -> int:
+        return self._push(args, now, record, left=False)
+
+    def lrange(self, args: list[bytes], now: int, record: Record) -> list[bytes]:
+        key, raw_start, raw_stop = args
+        start, stop = integer(raw_start), integer(raw_stop)
+        value = self._typed(key, now, list) or []
+        start = max(start + len(value), 0) if start < 0 else start
+        stop = stop + len(value) if stop < 0 else stop
+        return value[start:stop + 1] if stop >= start else []
+
+    def hset(self, args: list[bytes], now: int, record: Record) -> int:
+        key, *pairs = args
+        if len(pairs) % 2:
+            raise CommandError("ERR wrong number of arguments")
+        value = self._typed(key, now, dict)
+        record()
+        if value is None:
+            value = {}
+            self.store.put(key, value)
+        previous_size = len(value)
+        value.update(zip(pairs[::2], pairs[1::2]))
+        return len(value) - previous_size
+
+    def hget(self, args: list[bytes], now: int, record: Record) -> bytes | None:
+        value = self._typed(args[0], now, dict) or {}
+        return value.get(args[1])
+
+    def hgetall(self, args: list[bytes], now: int, record: Record) -> list[bytes]:
+        value = self._typed(args[0], now, dict) or {}
+        return [item for pair in value.items() for item in pair]
+
+    def sadd(self, args: list[bytes], now: int, record: Record) -> int:
+        key, *members = args
+        value = self._typed(key, now, set)
+        record()
+        if value is None:
+            value = set()
+            self.store.put(key, value)
+        previous_size = len(value)
+        value.update(members)
+        return len(value) - previous_size
+
+    def sismember(self, args: list[bytes], now: int, record: Record) -> int:
+        value = self._typed(args[0], now, set) or set()
+        return int(args[1] in value)
+
+    def smembers(self, args: list[bytes], now: int, record: Record) -> list[bytes]:
+        return sorted(self._typed(args[0], now, set) or set())
