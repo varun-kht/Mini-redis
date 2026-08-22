@@ -1,10 +1,14 @@
-"""Route commands under the store lock."""
+"""RESP command routing. Writes are logged under the same lock as their mutation."""
 
 import re
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from internal.protocol import MAX_BULK, Error, Status
 from internal.store import Store
+
+if TYPE_CHECKING:
+    from internal.persistence import AppendOnlyFile
 
 OK = Status(b"OK")
 PONG = Status(b"PONG")
@@ -27,8 +31,9 @@ def integer(value: bytes) -> int:
 
 
 class Router:
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, aof: "AppendOnlyFile | None" = None):
         self.store = store
+        self.aof = aof
         self.commands = {
             b"PING": (0, 1, self.ping),
             b"ECHO": (1, 1, self.echo),
@@ -61,8 +66,13 @@ class Router:
             return self._execute(request)
         except CommandError as exc:
             return Error(str(exc).encode())
+        except OSError:
+            return Error(b"MISCONF append-only file write failed")
 
-    def _execute(self, request: list[bytes]) -> object:
+    def replay(self, request: list[bytes], timestamp: int) -> None:
+        self._execute(request, timestamp)
+
+    def _execute(self, request: list[bytes], timestamp: int | None = None) -> object:
         command = self.commands.get(request[0].upper())
         if command is None:
             raise CommandError("ERR unknown command")
@@ -72,7 +82,22 @@ class Router:
             raise CommandError("ERR wrong number of arguments")
 
         with self.store.lock:
-            return handler(args, self.store.time(), lambda: None)
+            now = self.store.time() if timestamp is None else timestamp
+            if now < self.store.last_time:
+                raise CommandError("AOF timestamp moved backwards")
+            self.store.last_time = now
+            recorded = False
+
+            def record() -> None:
+                nonlocal recorded
+                recorded = True
+                if timestamp is None and self.aof is not None:
+                    self.aof.append(now, request)
+
+            result = handler(args, now, record)
+            if timestamp is not None and not recorded:
+                raise CommandError("AOF contains a read command")
+            return result
 
     def _typed(self, key: bytes, now: int, expected: type):
         value = self.store.get(key, now)
