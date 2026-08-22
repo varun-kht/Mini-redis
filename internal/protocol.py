@@ -38,16 +38,16 @@ def _length(stream: BinaryIO, prefix: bytes, limit: int) -> tuple[int, int]:
     return size, len(line)
 
 
-def read_request(stream: BinaryIO) -> list[bytes]:
+def read_request(stream: BinaryIO, *, metadata: bool = False) -> list[bytes]:
     """Read one nonempty array of bulk strings, leaving pipeline data buffered."""
-    count, total = _length(stream, b"*", MAX_ARGUMENTS)
+    count, total = _length(stream, b"*", MAX_ARGUMENTS + int(metadata))
     if count == 0:
         raise ProtocolError("empty command")
     args = []
     for _ in range(count):
         size, header_size = _length(stream, b"$", MAX_BULK)
         total += header_size + size + 2
-        if total > MAX_REQUEST:
+        if total > MAX_REQUEST + (MAX_HEADER if metadata else 0):
             raise ProtocolError("request exceeds size limit")
         payload = stream.read(size)
         ending = stream.read(2)
