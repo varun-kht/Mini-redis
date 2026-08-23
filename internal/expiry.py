@@ -11,10 +11,9 @@ class ExpiryWorker(threading.Thread):
         self.stopping = threading.Event()
 
     def run(self) -> None:
-        while not self.stopping.is_set():
+        while not self.stopping.wait(self.interval):
             with self.store.lock:
                 self.store.expire(self.store.time())
-            self.stopping.wait(self.interval)
 
     def close(self) -> None:
         self.stopping.set()
