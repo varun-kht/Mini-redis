@@ -1,10 +1,15 @@
 import io
+import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
 
 from internal.command import OK, PONG, Router
 from internal.expiry import ExpiryWorker
+from internal.persistence import AppendOnlyFile, RecoveryError
 from internal.protocol import MAX_BULK, Error, ProtocolError, read_request, write_response
 from internal.store import Store
 
@@ -111,3 +116,80 @@ class CommandTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(lambda _: increment(), range(8)))
         self.assertEqual(self.call(b"GET", b"counter"), b"2000")
+
+
+class PersistenceTests(unittest.TestCase):
+    def test_recovery_across_expiry_and_partial_tail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "test.aof")
+            now = 1000
+            with ExitStack() as cleanup:
+                aof = AppendOnlyFile(path)
+                cleanup.callback(aof.close)
+                router = Router(Store(lambda: now), aof)
+                router.execute([b"SET", b"expired", b"text", b"PX", b"5"])
+                router.execute([b"SET", b"session", b"x", b"PX", b"50"])
+                now = 1006
+                self.assertEqual(router.execute([b"INCR", b"expired"]), 1)
+            complete_size = path.stat().st_size
+            with path.open("ab") as stream:
+                stream.write(b"*2\r\n$4\r\n")
+
+            with ExitStack() as cleanup:
+                aof = AppendOnlyFile(path)
+                cleanup.callback(aof.close)
+                router = Router(Store(lambda: 1010), aof)
+                self.assertEqual(aof.recover(router.replay), 8)
+                self.assertEqual(path.stat().st_size, complete_size)
+                self.assertEqual(router.execute([b"GET", b"expired"]), b"1")
+                self.assertEqual(router.execute([b"PTTL", b"session"]), 40)
+                self.assertEqual(router.execute([b"INCR", b"expired"]), 2)
+
+    def test_compaction_preserves_types_expiration_and_later_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "test.aof")
+            with ExitStack() as cleanup:
+                aof = AppendOnlyFile(path)
+                cleanup.callback(aof.close)
+                router = Router(Store(lambda: 1000), aof)
+                for index in range(20):
+                    router.execute([b"SET", b"k", str(index).encode()])
+                router.execute([b"LPUSH", b"list", b"a", b"b"])
+                router.execute([b"PEXPIREAT", b"list", b"1500"])
+                router.execute([b"HSET", b"hash", b"f", b"v"])
+                router.execute([b"SADD", b"set", b"member"])
+                before = path.stat().st_size
+                self.assertEqual(router.execute([b"AOFREWRITE"]), OK)
+                self.assertLess(path.stat().st_size, before)
+                self.assertEqual(router.execute([b"INCR", b"k"]), 20)
+            with ExitStack() as cleanup:
+                aof = AppendOnlyFile(path)
+                cleanup.callback(aof.close)
+                router = Router(Store(lambda: 1100), aof)
+                self.assertEqual(aof.recover(router.replay), 0)
+                self.assertEqual(router.execute([b"GET", b"k"]), b"20")
+                self.assertEqual(router.execute([b"LRANGE", b"list", b"0", b"-1"]), [b"b", b"a"])
+                self.assertEqual(router.execute([b"PTTL", b"list"]), 400)
+                self.assertEqual(router.execute([b"HGET", b"hash", b"f"]), b"v")
+                self.assertEqual(router.execute([b"SMEMBERS", b"set"]), [b"member"])
+
+    def test_write_failure_preserves_state_and_corruption_fails_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "test.aof")
+            with ExitStack() as cleanup:
+                aof = AppendOnlyFile(path)
+                cleanup.callback(aof.close)
+                router = Router(Store(), aof)
+                with self.assertRaises(BlockingIOError):
+                    AppendOnlyFile(path)
+                with patch("internal.persistence.os.fsync", side_effect=OSError("failed")):
+                    self.assertIsInstance(router.execute([b"SET", b"k", b"value"]), Error)
+                self.assertIsNone(router.execute([b"GET", b"k"]))
+                self.assertEqual(path.stat().st_size, 0)
+            path.write_bytes(b"non-RESP\r\n")
+            with ExitStack() as cleanup:
+                aof = AppendOnlyFile(path)
+                cleanup.callback(aof.close)
+                with self.assertRaises(RecoveryError):
+                    aof.recover(Router(Store()).replay)
+            self.assertEqual(path.read_bytes(), b"non-RESP\r\n")
