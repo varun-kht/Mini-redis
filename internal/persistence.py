@@ -3,11 +3,13 @@
 import fcntl
 import io
 import os
-from collections.abc import Callable
+import tempfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import BinaryIO
 
-from internal.protocol import read_request, write_response
+from internal.protocol import MAX_BULK, MAX_REQUEST, read_request, write_response
+from internal.store import Store
 
 
 class RecoveryError(ValueError):
@@ -28,6 +30,30 @@ def _write_record(stream: BinaryIO, timestamp: int, request: list[bytes]) -> Non
     data = encoded.getbuffer()
     if stream.write(data) != len(data):
         raise OSError("short AOF write")
+
+
+def _snapshot(store: Store) -> Iterator[list[bytes]]:
+    for key, value in store.values.items():
+        if isinstance(value, bytes):
+            if len(key) + len(value) <= MAX_REQUEST - 256:
+                yield [b"SET", key, value]
+            else:
+                yield [b"SET", key, b""]
+                chunk = MAX_BULK // 2
+                for offset in range(0, len(value), chunk):
+                    yield [b"APPEND", key, value[offset:offset + chunk]]
+        elif isinstance(value, list):
+            for item in value:
+                yield [b"RPUSH", key, item]
+        elif isinstance(value, dict):
+            for field, item in value.items():
+                yield [b"HSET", key, field, item]
+        else:
+            for member in value:
+                yield [b"SADD", key, member]
+        deadline = store.deadlines.get(key)
+        if deadline is not None:
+            yield [b"PEXPIREAT", key, str(deadline).encode()]
 
 
 class AppendOnlyFile:
@@ -86,6 +112,32 @@ class AppendOnlyFile:
             except OSError:
                 pass
             raise
+
+    def rewrite(self, store: Store, timestamp: int) -> None:
+        if self.failed:
+            raise OSError("AOF writer is unavailable")
+        store.expire(timestamp)
+        temp = tempfile.NamedTemporaryFile(
+            dir=self.path.parent, prefix=f".{self.path.name}-", buffering=0, delete=False
+        )
+        path = Path(temp.name)
+        try:
+            for request in _snapshot(store):
+                _write_record(temp, timestamp, request)
+            os.fsync(temp.fileno())
+            os.replace(path, self.path)
+            old_file = self.file
+            self.file = temp
+            old_file.close()
+            try:
+                _sync_directory(self.path.parent)
+            except OSError:
+                self.failed = True
+                raise
+        finally:
+            if self.file is not temp:
+                temp.close()
+                path.unlink(missing_ok=True)
 
     def close(self) -> None:
         try:

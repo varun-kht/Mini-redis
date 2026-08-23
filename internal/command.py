@@ -63,6 +63,14 @@ class Router:
 
     def execute(self, request: list[bytes]) -> object:
         try:
+            if request[0].upper() == b"AOFREWRITE":
+                if len(request) != 1:
+                    raise CommandError("ERR wrong number of arguments")
+                if self.aof is None:
+                    raise CommandError("ERR AOF is disabled")
+                with self.store.lock:
+                    self.aof.rewrite(self.store, self.store.time())
+                return OK
             return self._execute(request)
         except CommandError as exc:
             return Error(str(exc).encode())
