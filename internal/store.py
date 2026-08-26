@@ -1,5 +1,6 @@
 """In-memory values and deadlines, protected by a single store lock."""
 
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -43,3 +44,17 @@ class Store:
     def expire(self, now: int) -> None:
         for key in [key for key, deadline in self.deadlines.items() if deadline <= now]:
             self.delete(key)
+
+    def stats(self) -> tuple[int, int, int]:
+        with self.lock:
+            self.expire(self.time())
+            size = sys.getsizeof(self.values) + sys.getsizeof(self.deadlines)
+            size += sum(sys.getsizeof(deadline) for deadline in self.deadlines.values())
+            for key, value in self.values.items():
+                size += sys.getsizeof(key) + sys.getsizeof(value)
+                if isinstance(value, dict):
+                    size += sum(sys.getsizeof(field) + sys.getsizeof(item)
+                                for field, item in value.items())
+                elif isinstance(value, (set, list)):
+                    size += sum(sys.getsizeof(item) for item in value)
+            return len(self.values), len(self.deadlines), size
