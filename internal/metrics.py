@@ -1,8 +1,9 @@
-"""Track command latency, error counts, and connected clients."""
+"""Bounded command metrics and a Prometheus text endpoint."""
 
 import threading
 from collections import Counter
 from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from internal.store import Store
 
@@ -73,3 +74,27 @@ class Metrics:
                     f"mini_redis_command_duration_seconds_sum{{{label}}} {sample.seconds:.9f}",
                 ])
         return ("\n".join(lines) + "\n").encode()
+
+
+class MetricsServer(HTTPServer):
+    def __init__(self, address: tuple[str, int], metrics: Metrics):
+        self.metrics = metrics
+        super().__init__(address, MetricsHandler)
+
+
+class MetricsHandler(BaseHTTPRequestHandler):
+    timeout = 2
+
+    def do_GET(self) -> None:
+        if self.path != "/metrics":
+            self.send_error(404)
+            return
+        body = self.server.metrics.render()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
