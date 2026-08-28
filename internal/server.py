@@ -92,3 +92,11 @@ class ClientHandler(socketserver.StreamRequestHandler):
             serve_client(self.rfile, self.wfile, self.server.router, self.server.metrics)
         except ConnectionError:
             pass
+
+    def finish(self) -> None:
+        try:
+            self.wfile.close()
+        except ConnectionError:
+            pass
+        finally:
+            self.rfile.close()

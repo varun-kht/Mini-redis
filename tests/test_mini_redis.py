@@ -1,5 +1,8 @@
 import io
+import os
+import socket
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -9,8 +12,10 @@ from unittest.mock import patch
 
 from internal.command import OK, PONG, Router
 from internal.expiry import ExpiryWorker
+from internal.metrics import Metrics
 from internal.persistence import AppendOnlyFile, RecoveryError
 from internal.protocol import MAX_BULK, Error, ProtocolError, read_request, write_response
+from internal.server import TCPServer, serve_client
 from internal.store import Store
 
 
@@ -193,3 +198,53 @@ class PersistenceTests(unittest.TestCase):
                 with self.assertRaises(RecoveryError):
                     aof.recover(Router(Store()).replay)
             self.assertEqual(path.read_bytes(), b"non-RESP\r\n")
+
+
+class ServerTests(unittest.TestCase):
+    def test_live_stream_pipeline_and_metrics(self):
+        store = Store()
+        router = Router(store)
+        metrics = Metrics(store)
+        with ExitStack() as cleanup:
+            server, client = socket.socketpair()
+            cleanup.enter_context(server)
+            cleanup.enter_context(client)
+            reader = cleanup.enter_context(os.fdopen(os.dup(server.fileno()), "rb"))
+            writer = cleanup.enter_context(os.fdopen(os.dup(server.fileno()), "wb"))
+            replies = cleanup.enter_context(os.fdopen(os.dup(client.fileno()), "rb"))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                task = pool.submit(serve_client, reader, writer, router, metrics)
+                os.write(client.fileno(), frame(b"SET", b"a", b"x") + frame(b"GET", b"a")
+                         + frame(b"BAD") + frame(b"QUIT") + frame(b"PING"))
+                task.result(timeout=3)
+                expected = b"+OK\r\n$1\r\nx\r\n-ERR unknown command\r\n+OK\r\n"
+                self.assertEqual(replies.read(len(expected)), expected)
+        body = metrics.render()
+        self.assertIn(b'mini_redis_keys 1', body)
+        self.assertIn(b'mini_redis_command_errors_total{command="UNKNOWN"} 1', body)
+        self.assertIn(b'mini_redis_command_duration_seconds_count{command="SET"} 1', body)
+        self.assertNotIn(b'command="PING"', body)
+
+    def test_tcp_listener_and_shutdown(self):
+        store = Store()
+        metrics = Metrics(store)
+        try:
+            server = TCPServer(("127.0.0.1", 0), Router(store), metrics, 2)
+        except PermissionError as exc:
+            self.skipTest(f"sandbox disallows TCP sockets ({exc})")
+        with server:
+            listener = threading.Thread(target=server.serve_forever)
+            listener.start()
+            try:
+                with socket.create_connection(server.server_address, timeout=2) as client:
+                    with client.makefile("rb") as replies:
+                        client.sendall(frame(b"PING"))
+                        self.assertEqual(replies.readline(), b"+PONG\r\n")
+                        self.assertIn(b"mini_redis_connected_clients 1", metrics.render())
+                        server.shutdown()
+                        server.server_close()
+                        self.assertEqual(replies.read(1), b"")
+            finally:
+                server.shutdown()
+                listener.join()
+        self.assertIn(b"mini_redis_connected_clients 0", metrics.render())
