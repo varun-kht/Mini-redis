@@ -4,11 +4,13 @@ import argparse
 import logging
 import os
 import signal
+import threading
 from contextlib import ExitStack
 from pathlib import Path
 
 from internal.command import Router
 from internal.expiry import ExpiryWorker
+from internal.metrics import Metrics, MetricsServer
 from internal.persistence import AppendOnlyFile, RecoveryError
 from internal.server import TCPServer
 from internal.store import Store
@@ -33,11 +35,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--host", default=os.getenv("MINI_REDIS_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=port, default=os.getenv("MINI_REDIS_PORT", "6380"))
     parser.add_argument("--aof", type=Path, default=os.getenv("MINI_REDIS_AOF") or None)
+    parser.add_argument("--metrics-host", default=os.getenv("MINI_REDIS_METRICS_HOST", "127.0.0.1"))
+    parser.add_argument("--metrics-port", type=port, default=os.getenv("MINI_REDIS_METRICS_PORT"))
+    parser.add_argument("--max-clients", type=positive, default=os.getenv("MINI_REDIS_MAX_CLIENTS", "128"))
     return parser.parse_args()
 
 
 def run(args: argparse.Namespace) -> None:
     store = Store()
+    metrics = Metrics(store)
     stopping = False
 
     def stop(signum: int, frame: object) -> None:
@@ -64,7 +70,17 @@ def run(args: argparse.Namespace) -> None:
         expiry = ExpiryWorker(store)
         expiry.start()
         cleanup.callback(expiry.close)
-        server = cleanup.enter_context(TCPServer((args.host, args.port), router))
+        if args.metrics_port is not None:
+            metrics_server = cleanup.enter_context(
+                MetricsServer((args.metrics_host, args.metrics_port), metrics)
+            )
+            exporter = threading.Thread(target=metrics_server.serve_forever, name="metrics")
+            exporter.start()
+            cleanup.callback(exporter.join)
+            cleanup.callback(metrics_server.shutdown)
+            logging.info("Metrics listening on %s:%s", *metrics_server.server_address)
+
+        server = cleanup.enter_context(TCPServer((args.host, args.port), router, metrics, args.max_clients))
         logging.info("Mini Redis listening on %s:%s", *server.server_address)
         while not stopping:
             server.handle_request()
