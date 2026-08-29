@@ -7,6 +7,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY mini_redis.py .
 COPY internal/ internal/
+RUN mkdir /data && chown 10001:10001 /data
+USER 10001:10001
 
 EXPOSE 6380
 ENTRYPOINT ["python", "-m", "mini_redis"]
