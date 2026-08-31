@@ -2,5 +2,12 @@ services:
   mini-redis:
     image: mini-redis:local
     build: .
+    environment:
+      MINI_REDIS_AOF: /data/appendonly.aof
     ports:
       - "127.0.0.1:6380:6380"
+    volumes:
+      - mini-redis-data:/data
+
+volumes:
+  mini-redis-data:
