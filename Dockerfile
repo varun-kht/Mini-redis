@@ -11,4 +11,5 @@ RUN mkdir /data && chown 10001:10001 /data
 USER 10001:10001
 
 EXPOSE 6380
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s CMD ["python", "-m", "internal.healthcheck"]
 ENTRYPOINT ["python", "-m", "mini_redis"]
