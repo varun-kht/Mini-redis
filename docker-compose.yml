@@ -4,8 +4,11 @@ services:
     build: .
     environment:
       MINI_REDIS_AOF: /data/appendonly.aof
+      MINI_REDIS_METRICS_HOST: 0.0.0.0
+      MINI_REDIS_METRICS_PORT: "9121"
     ports:
       - "127.0.0.1:6380:6380"
+      - "127.0.0.1:9121:9121"
     volumes:
       - mini-redis-data:/data
 
