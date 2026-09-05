@@ -11,9 +11,11 @@ from internal.store import Store
 
 def main() -> None:
     input_stream = io.BytesIO()
-    for index in range(1_000):
+    for index in range(10_000):
         key = f"key:{index}".encode()
         write_response(input_stream, (b"SET", key, b"0"))
+        write_response(input_stream, (b"INCR", key))
+        write_response(input_stream, (b"GET", key))
         write_response(input_stream, (b"DEL", key))
     input_stream.seek(0)
     store = Store()
