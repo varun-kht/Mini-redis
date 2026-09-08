@@ -1,1 +1,1 @@
-"""Mini Redis internals."""
+"""Mini Redis server components."""

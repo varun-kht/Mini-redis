@@ -106,3 +106,16 @@ TCP client → connection worker → RESP2 decoder → command router → store
 - [Metrics](internal/metrics.py) exposes connected clients, key counts, approximate Python object memory, command errors, and a command-duration histogram at `/metrics`. Command duration includes lock wait and AOF sync time. The separate TCP benchmark measures client round trips.
 
 A single store lock makes command ordering straightforward to follow. Its effects are measurable under load, especially with AOF sync enabled.
+
+## Test and measure
+
+```sh
+make test
+make benchmark ARGS="--port 6380 --clients 8 --requests 5000"
+make profile
+python -m pstats mini-redis.prof
+```
+
+The TCP benchmark reports operations per second and mean, P95, and P99 latency for `SET`, `GET`, `INCR`, and `DEL`. The request count applies to each command. The profile runs the RESP and storage path in one process using in-memory streams.
+
+Future experiments include transactions, pub/sub, eviction, replication, and sharding.
